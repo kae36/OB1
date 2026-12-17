@@ -84,19 +84,26 @@ const server = new McpServer({
 
 // ── 1. brain_search_thoughts ────────────────────────────────────────────
 
+const HYBRID_STOPWORDS = new Set(
+  ("a an and are as at be by did do does for from has have how i in is it me my " +
+    "of on or tell that the their there this to was were what when where which " +
+    "who whom whose why with about according")
+    .split(" "),
+);
+
 server.registerTool(
   "brain_search_thoughts",
   {
     title: "Search Thoughts (Enhanced)",
     description:
-      "Search over your stored thoughts. Supports semantic (vector) and text (full-text) modes. Namespaced with brain_ prefix to avoid collision with the stock search_thoughts tool when both MCP servers are connected.",
+      "Search over your stored thoughts. Modes: hybrid (default; vector + full-text merged by reciprocal rank fusion), semantic (vector only), text (full-text only). Namespaced with brain_ prefix to avoid collision with the stock search_thoughts tool when both MCP servers are connected.",
     inputSchema: z.object({
       query: z.string().min(2).describe("Search query"),
       mode: z
-        .enum(["semantic", "text"])
-        .default("semantic")
+        .enum(["hybrid", "semantic", "text"])
+        .default("hybrid")
         .optional()
-        .describe("Search mode: semantic (vector similarity) or text (full-text search)"),
+        .describe("Search mode: hybrid (default: semantic and full-text merged), semantic (vector similarity), or text (full-text search)"),
       limit: z.number().int().min(1).max(50).default(8).optional(),
       offset: z
         .number()
@@ -111,7 +118,7 @@ server.registerTool(
         .max(1)
         .default(0.3)
         .optional()
-        .describe("Minimum similarity threshold (semantic mode only)"),
+        .describe("Minimum similarity threshold (semantic and hybrid modes)"),
       start_date: z
         .string()
         .optional()
@@ -127,7 +134,7 @@ server.registerTool(
     try {
       const raw = params as Record<string, unknown>;
       const query = asString(raw.query, "").trim();
-      const mode = asString(raw.mode, "semantic");
+      const mode = asString(raw.mode, "hybrid");
       const limit = asInteger(raw.limit, 8, 1, 50);
       const offset = asInteger(raw.offset, 0, 0, Number.MAX_SAFE_INTEGER);
       const minSimilarity = asNumber(raw.min_similarity, 0.3, 0, 1);
@@ -244,12 +251,52 @@ server.registerTool(
         throw new Error(`match_thoughts failed: ${error.message}`);
       }
 
-      const allRows = (data ?? []) as ThoughtRow[];
-      const rows = allRows
-        .filter((row) => row.sensitivity_tier !== "restricted")
-        .filter((row) => !startDate || row.created_at >= startDate)
-        .filter((row) => !endDate || row.created_at <= endDate)
-        .slice(0, limit);
+      const keep = (row: ThoughtRow) =>
+        row.sensitivity_tier !== "restricted" &&
+        (!startDate || row.created_at >= startDate) &&
+        (!endDate || row.created_at <= endDate);
+      const semanticRows = ((data ?? []) as ThoughtRow[]).filter(keep);
+      let rows = semanticRows.slice(0, limit);
+
+      if (mode === "hybrid") {
+        // Vector similarity ranks a note by its overall meaning, so a note
+        // whose key fact is one clause ("son of my daughter Jamie") can rank
+        // below looser matches. Full-text catches it; reciprocal rank fusion
+        // (k = 60) merges both lists by rank, not by incomparable scores.
+        // search_thoughts_text uses the 'simple' config: every word must match
+        // (no stopwords) and "Jamie's" only matches "Jamie's". Keep the
+        // content words of a natural question ("who is Jamie's son" -> "jamie son").
+        const textQuery = query
+          .toLowerCase()
+          .replace(/\b(according to|in|from) my open brain\b/g, " ")
+          .replace(/['’]s\b/g, "")
+          .split(/[^\p{L}\p{N}]+/u)
+          .filter((word) => word && !HYBRID_STOPWORDS.has(word))
+          .join(" ");
+        let textRows: ThoughtRow[] = [];
+        if (textQuery) {
+          const { data: textData, error: textError } = await supabase.rpc(
+            "search_thoughts_text",
+            { p_query: textQuery, p_limit: fetchCount, p_filter: semanticFilter, p_offset: 0 },
+          );
+          if (textError) {
+            throw new Error(`search_thoughts_text failed: ${textError.message}`);
+          }
+          textRows = ((textData ?? []) as ThoughtRow[]).filter(keep);
+        }
+        const fused = new Map<string, { row: ThoughtRow; score: number }>();
+        for (const list of [semanticRows, textRows]) {
+          list.forEach((row, index) => {
+            const entry = fused.get(String(row.id)) ?? { row, score: 0 };
+            entry.score += 1 / (60 + index + 1);
+            fused.set(String(row.id), entry);
+          });
+        }
+        rows = [...fused.values()]
+          .sort((a, b) => b.score - a.score)
+          .slice(0, limit)
+          .map(({ row, score }) => ({ ...row, rrf_score: score }));
+      }
 
       if (rows.length === 0) {
         return toolSuccess("No matches found.", { results: [] });
